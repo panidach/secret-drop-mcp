@@ -3,9 +3,10 @@
 
 Asks the user for a secret through a one-time web form instead of the chat. The
 page (docs/, on GitHub Pages) encrypts it in the browser to this server's public
-key and posts only ciphertext through a temporary Cloudflare quick tunnel, so
-this server is the only place it is ever readable. It's saved to
-~/.config/secrets/<name>. No tool returns a secret's value.
+key and posts only ciphertext through a temporary Cloudflare quick tunnel, or,
+when that can't start, through a one-off ntfy.sh topic, so this server is the
+only place it is ever readable. It's saved to ~/.config/secrets/<name>. No tool
+returns a secret's value.
 
     server.py                   run as an MCP server (stdio)
     server.py init-key          create the key pair and write docs/pubkey.json
@@ -30,9 +31,14 @@ box = drop.Dropbox()
 atexit.register(box.close)
 
 
+def _error(e: Exception) -> dict:
+    # Returned rather than raised: a raised error reaches Claude only as "Error executing tool".
+    return {"error": str(e) or type(e).__name__}
+
+
 @mcp.tool()
 async def request_secret(name: str, prefix: str = "", note: str = "", minutes: int = 15,
-                         send_link: bool = True) -> dict:
+                         via: str = "auto", send_link: bool = True) -> dict:
     """Ask the user for a secret (API token, password, webhook URL, ...) without it passing through the chat.
 
     Opens a one-time form. The user pastes the secret into it, their browser encrypts it to this
@@ -43,14 +49,21 @@ async def request_secret(name: str, prefix: str = "", note: str = "", minutes: i
     The form link is sent straight to the user (e.g. to their Google Chat) and not returned:
     when `delivered` is true, just tell them it's there - don't repeat or ask for the link. Only
     when `delivered` is false is `link` returned: then give it to the user exactly as returned, in
-    full, on its own line (it's long; a shortened one won't work).
+    full, on its own line (it's long; a shortened one won't work). If no form could be opened,
+    the result has `error` with the reason instead.
 
     name: file name - lowercase letters, digits and dashes, e.g. "gchat-webhook".
     prefix: optional start the value must have, e.g. "https://chat.googleapis.com/"; others are refused.
     note: optional line shown with the link and on the form, e.g. what it's for or where to find it.
     minutes: how long the link stays valid, 1-60 (default 15).
+    via: "auto" (default) uses a Cloudflare quick tunnel and falls back to ntfy.sh when the tunnel
+      can't start (the result's `via` says which, and `fallback_reason` why); "cloudflare" or "ntfy"
+      uses only that one.
     send_link: False returns the link instead of sending it, e.g. if the user says it never arrived."""
-    req, link = await asyncio.to_thread(box.create, name, prefix, note, minutes)
+    try:
+        req, link = await asyncio.to_thread(box.create, name, prefix, note, minutes, via)
+    except Exception as e:
+        return _error(e)
     sent, why = await asyncio.to_thread(drop.deliver, req, link) if send_link else (False, "send_link=False")
     if sent:
         return {**req.info(), "delivered": True}
@@ -63,19 +76,28 @@ async def secret_status(request_id: str, wait_seconds: int = 0) -> dict:
 
     wait_seconds (0-300) blocks until it's no longer pending or the time is up. Once saved it
     reports the path and length, never the value. Only this session's requests are known."""
-    return await asyncio.to_thread(box.status, request_id, wait_seconds)
+    try:
+        return await asyncio.to_thread(box.status, request_id, wait_seconds)
+    except Exception as e:
+        return _error(e)
 
 
 @mcp.tool()
 def cancel_secret_request(request_id: str) -> dict:
     """Cancel a pending request_secret request, so its link stops working."""
-    return box.cancel(request_id)
+    try:
+        return box.cancel(request_id)
+    except Exception as e:
+        return _error(e)
 
 
 @mcp.tool()
 def list_secrets() -> list:
     """Secrets saved in ~/.config/secrets: name, path, size, modified time. Never the values."""
-    return drop.list_secrets()
+    try:
+        return drop.list_secrets()
+    except Exception as e:
+        return [_error(e)]
 
 
 def _cli(argv: list[str]) -> None:
@@ -87,6 +109,7 @@ def _cli(argv: list[str]) -> None:
     rq.add_argument("--prefix", default="")
     rq.add_argument("--note", default="")
     rq.add_argument("--minutes", type=int, default=15)
+    rq.add_argument("--via", choices=("auto", "cloudflare", "ntfy"), default="auto")
     rq.add_argument("--print-link", action="store_true", help="print the link instead of sending it")
     args = ap.parse_args(argv)
 
@@ -97,7 +120,9 @@ def _cli(argv: list[str]) -> None:
         print("key %s (%s): wrote %s - commit and push it" % (keys.kid, drop.KEY_PATH, out))
         return
 
-    req, link = box.create(args.name, args.prefix, args.note, args.minutes)
+    req, link = box.create(args.name, args.prefix, args.note, args.minutes, args.via)
+    if req.fallback_reason:
+        print("using ntfy.sh: " + req.fallback_reason, file=sys.stderr)
     sent, why = (False, "--print-link") if args.print_link else drop.deliver(req, link)
     print("sent the form link to the user" if sent else link, flush=True)
     info = box.status(req.id)

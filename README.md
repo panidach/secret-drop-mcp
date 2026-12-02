@@ -10,13 +10,20 @@ that only the server that asked can read it. It's saved to
 your browser ──loads the form──────▶ GitHub Pages (docs/: static code + the server's PUBLIC key)
      │  encrypts in the browser (WebCrypto)
      └──ciphertext only──▶ Cloudflare quick tunnel ──▶ this server (PRIVATE key decrypts, writes the file)
+                     or ▶ ntfy.sh one-off topic ─────▶ this server, subscribed (fallback)
 ```
+
+The Cloudflare tunnel is tried first. If it can't start (Cloudflare limits
+account-less quick tunnels, and answers 429 when an IP asks too often), the
+link uses ntfy.sh instead: the page posts the sealed secret to a one-off topic
+that this server subscribes to, and reads the server's answer from a reply
+topic. Nothing connects in to this machine that way.
 
 ## Tools
 
 | Tool | What it does |
 |------|--------------|
-| `request_secret(name, prefix?, note?, minutes?, send_link?)` | Opens a one-time form and sends its link to you (see below), or returns it. `prefix` refuses values that don't start with it; `note` is shown with the link and on the form; the link is valid 1–60 min (default 15). |
+| `request_secret(name, prefix?, note?, minutes?, via?, send_link?)` | Opens a one-time form and sends its link to you (see below), or returns it. `prefix` refuses values that don't start with it; `note` is shown with the link and on the form; the link is valid 1–60 min (default 15). `via`: `auto` (default: Cloudflare, then ntfy.sh), `cloudflare` or `ntfy`; the result's `via` says which was used and `fallback_reason` why. If no form could be opened, the result has `error` with the reason. |
 | `secret_status(request_id, wait_seconds?)` | `pending` / `saved` (path, length) / `expired` / `cancelled`. Waits up to 300 s for a change. |
 | `cancel_secret_request(request_id)` | Kills a pending link. |
 | `list_secrets()` | Names, sizes and dates in `~/.config/secrets`. |
@@ -42,6 +49,20 @@ never has to be retyped in the chat. Without it, or if sending fails,
 - **Cloudflare** only ever sees ciphertext. It never serves the page's code, so
   it has nothing to tamper with. The tunnel runs only while a request is
   pending, and nothing else answers through it.
+- **ntfy.sh** (fallback) only ever sees ciphertext too. The page posts it with
+  `cache=no`, so ntfy hands it to the subscribed server and stores nothing; the
+  server subscribes only while the request is pending. Its answer (saved, or
+  what was wrong; never the value or the name) goes to a reply topic the page
+  polls, and carries an `ack` that only the sending page and this server can
+  derive from the shared secret, so an answer posted by anyone else is ignored.
+  Topics are named after the request id, which only the link carries. Whoever
+  knows the id (ntfy, or anyone holding the link) can, as on the tunnel path,
+  submit a value of their own before you do, but can't read yours or fake the
+  page's result. Unlike the tunnel path, anyone subscribed to the topic at the
+  moment you send can record the ciphertext, which only matters if the
+  server's private key later leaks. Answers stay on ntfy.sh for about 12 hours.
+- **`docs/pubkey.json` lists the ways the published page supports** (`ways`).
+  The server only hands out an ntfy link once Pages serves a page that has it.
 - **GitHub** serves the static code and public key, and never sees the
   secret. Check the page address is `porraphitchuasuk.github.io/secret-drop-mcp`.
 - **The link's `#fragment`** (tunnel host, request id, name) is never sent to
@@ -61,8 +82,8 @@ claude mcp add-json --scope user secret-drop \
   '{"type":"stdio","command":"'"$PWD"'/.venv/bin/python","args":["'"$PWD"'/server.py"],"env":{"SECRET_DROP_NOTIFY":"/path/to/notify"}}'
 ```
 
-Needs `cloudflared` (Cloudflare's apt repo), and GitHub Pages serving `docs/`
-from `main`. From a shell, `server.py request NAME [--prefix …] [--note …]`
+Needs `cloudflared` (Cloudflare's apt repo) and outbound HTTPS to ntfy.sh, and
+GitHub Pages serving `docs/` from `main`. From a shell, `server.py request NAME [--prefix …] [--note …]`
 prints the link and waits for the result.
 
 Tests (`node` runs `docs/seal.js` exactly as the browser would):

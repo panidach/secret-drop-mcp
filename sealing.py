@@ -57,16 +57,30 @@ class KeyPair:
         return cls(key)
 
     def public_json(self) -> dict:
-        """What docs/pubkey.json publishes for the page."""
-        return {"v": 1, "kid": self.kid, "key": self.public_b64u}
+        """What docs/pubkey.json publishes for the page. `ways`: how the page can reach the server,
+        so the server never hands out an ntfy link while Pages still serves a page without it."""
+        return {"v": 1, "kid": self.kid, "key": self.public_b64u, "ways": ["cloudflare", "ntfy"]}
+
+    def _shared(self, payload: dict) -> bytes:
+        epk = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), unb64u(payload["epk"]))
+        return self._key.exchange(ec.ECDH(), epk)
+
+    def ack(self, payload: dict, request_id: str) -> str:
+        """docs/seal.js's `ack` for this payload: proves an answer came from this server.
+        Raises ValueError if the payload has no usable key."""
+        try:
+            shared = self._shared(payload)
+        except Exception as e:
+            raise ValueError("no usable epk") from e
+        return b64u(HKDF(algorithm=hashes.SHA256(), length=16, salt=request_id.encode(),
+                         info=INFO + b" ack").derive(shared))
 
     def open(self, payload: dict, request_id: str, name: str) -> str:
         """Decrypt a docs/seal.js payload. Raises ValueError unless it was sealed for this request."""
         try:
             if payload.get("v") != 1:
                 raise ValueError("unknown version")
-            epk = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), unb64u(payload["epk"]))
-            shared = self._key.exchange(ec.ECDH(), epk)
+            shared = self._shared(payload)
             key = HKDF(algorithm=hashes.SHA256(), length=32, salt=request_id.encode(),
                        info=INFO).derive(shared)
             plain = AESGCM(key).decrypt(unb64u(payload["iv"]), unb64u(payload["ct"]),
